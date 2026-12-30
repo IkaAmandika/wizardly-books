@@ -1077,13 +1077,17 @@ body {
   font-size: var(--reader-font-size);
   line-height: 1.76;
   color: var(--reader-ink);
-  text-align: left;
+  text-align: justify;
+  text-justify: inter-word;
+  -webkit-hyphens: auto;
   hyphens: auto;
+  overflow-wrap: break-word;
 }
 
 .reader-body p {
   margin: 0 0 1.05em;
   text-indent: 1.3em;
+  text-align: justify;
 }
 
 .reader-body p.first-para {

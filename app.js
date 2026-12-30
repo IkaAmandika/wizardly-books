@@ -404,8 +404,9 @@
       t.subColor ? `--sub-color:${t.subColor}` : ''
     ].filter(Boolean).join(';');
 
+    const lazyAttr = book.cover && !String(book.cover).startsWith('data:') ? ' loading="lazy"' : '';
     const imgOrBg = book.cover
-      ? `<img src="${book.cover}" alt="${escapeHtml(book.shortTitle)} cover art" loading="lazy" />`
+      ? `<img src="${book.cover}" alt="${escapeHtml(book.shortTitle)} cover art"${lazyAttr} />`
       : `<div style="position:absolute;inset:0;background:linear-gradient(160deg, ${book.spineColor || '#4A2B26'} 0%, #1F1915 100%)"></div>`;
 
     const short = book.shortTitle.toUpperCase();
@@ -1029,23 +1030,61 @@
     return chapters;
   }
 
+  // Detect image MIME type from magic bytes (more reliable than filename extension)
+  function detectImageMime(bytes, fallbackName = '') {
+    if (bytes && bytes.length >= 4) {
+      if (bytes[0] === 0xFF && bytes[1] === 0xD8) return 'image/jpeg';
+      if (bytes[0] === 0x89 && bytes[1] === 0x50 && bytes[2] === 0x4E && bytes[3] === 0x47) return 'image/png';
+      if (bytes[0] === 0x47 && bytes[1] === 0x49 && bytes[2] === 0x46) return 'image/gif';
+      if (bytes[0] === 0x52 && bytes[1] === 0x49 && bytes[2] === 0x46 && bytes[3] === 0x46) return 'image/webp';
+    }
+    if (/\.png$/i.test(fallbackName)) return 'image/png';
+    if (/\.webp$/i.test(fallbackName)) return 'image/webp';
+    if (/\.gif$/i.test(fallbackName)) return 'image/gif';
+    return 'image/jpeg';
+  }
+
+  function bytesToDataUrl(bytes, mime) {
+    return new Promise((resolve) => {
+      const reader = new FileReader();
+      reader.onload = () => resolve(typeof reader.result === 'string' ? reader.result : null);
+      reader.onerror = () => resolve(null);
+      reader.readAsDataURL(new Blob([bytes], { type: mime }));
+    });
+  }
+
   // Resize any cover image blob/file cleanly so it stays crisp and fast on phones
   function resizeImageToDataUrl(blobOrFile, maxW = 520, maxH = 780) {
     return new Promise((resolve) => {
       const url = URL.createObjectURL(blobOrFile);
       const img = new Image();
       img.onload = () => {
-        const scale = Math.min(1, maxW / img.width, maxH / img.height);
-        const canvas = document.createElement('canvas');
-        canvas.width = Math.max(1, Math.round(img.width * scale));
-        canvas.height = Math.max(1, Math.round(img.height * scale));
-        canvas.getContext('2d').drawImage(img, 0, 0, canvas.width, canvas.height);
-        URL.revokeObjectURL(url);
-        resolve(canvas.toDataURL('image/jpeg', 0.82));
+        try {
+          const scale = Math.min(1, maxW / (img.naturalWidth || img.width || maxW), maxH / (img.naturalHeight || img.height || maxH));
+          const canvas = document.createElement('canvas');
+          canvas.width = Math.max(1, Math.round((img.naturalWidth || img.width) * scale));
+          canvas.height = Math.max(1, Math.round((img.naturalHeight || img.height) * scale));
+          const ctx = canvas.getContext('2d');
+          ctx.fillStyle = '#FFFFFF';
+          ctx.fillRect(0, 0, canvas.width, canvas.height);
+          ctx.drawImage(img, 0, 0, canvas.width, canvas.height);
+          URL.revokeObjectURL(url);
+          resolve(canvas.toDataURL('image/jpeg', 0.84));
+        } catch {
+          URL.revokeObjectURL(url);
+          const fr = new FileReader();
+          fr.onload = () => resolve(typeof fr.result === 'string' ? fr.result : null);
+          fr.onerror = () => resolve(null);
+          fr.readAsDataURL(blobOrFile);
+        }
       };
       img.onerror = () => {
         URL.revokeObjectURL(url);
-        resolve(null);
+        // Fallback: store raw data URL directly if canvas decode fails (e.g. CMYK / progressive edge cases)
+        const fr = new FileReader();
+        fr.onload = () => resolve(typeof fr.result === 'string' ? fr.result : null);
+        fr.onerror = () => resolve(null);
+        fr.readAsDataURL(blobOrFile);
       };
       img.src = url;
     });
@@ -1067,6 +1106,7 @@
     const binaries = {};
 
     for (let i = 0; i < totalEntries; i++) {
+      if (cdOffset + 46 > bytes.length) break;
       if (view.getUint32(cdOffset, true) !== 0x02014b50) break;
       const method = view.getUint16(cdOffset + 10, true);
       const compSize = view.getUint32(cdOffset + 20, true);
@@ -1074,12 +1114,14 @@
       const extraLen = view.getUint16(cdOffset + 30, true);
       const commentLen = view.getUint16(cdOffset + 32, true);
       const localOff = view.getUint32(cdOffset + 42, true);
-      const name = decoder.decode(bytes.subarray(cdOffset + 46, cdOffset + 46 + nameLen));
+      const name = decoder.decode(bytes.subarray(cdOffset + 46, cdOffset + 46 + nameLen)).replace(/\\/g, '/');
       cdOffset += 46 + nameLen + extraLen + commentLen;
 
-      const isText = /\.(xml|opf|xhtml|html|htm)$/i.test(name);
-      const isImg = /\.(jpe?g|png|webp)$/i.test(name);
+      if (name.endsWith('/')) continue;
+      const isText = /\.(xml|opf|xhtml|html|htm|ncx|svg)$/i.test(name);
+      const isImg = /\.(jpe?g|png|webp|gif)$/i.test(name);
       if (!isText && !isImg) continue;
+      if (localOff + 30 > bytes.length) continue;
 
       const lNameLen = view.getUint16(localOff + 26, true);
       const lExtraLen = view.getUint16(localOff + 28, true);
@@ -1087,14 +1129,15 @@
       const raw = bytes.subarray(dataStart, dataStart + compSize);
 
       let decodedBytes = null;
-      if (method === 0) {
-        decodedBytes = raw;
-      } else if (method === 8 && typeof DecompressionStream !== 'undefined') {
-        const ds = new DecompressionStream('deflate-raw');
-        const writer = ds.writable.getWriter();
-        writer.write(raw);
-        writer.close();
-        decodedBytes = new Uint8Array(await new Response(ds.readable).arrayBuffer());
+      try {
+        if (method === 0) {
+          decodedBytes = raw;
+        } else if (method === 8 && typeof DecompressionStream !== 'undefined') {
+          const stream = new Blob([raw]).stream().pipeThrough(new DecompressionStream('deflate-raw'));
+          decodedBytes = new Uint8Array(await new Response(stream).arrayBuffer());
+        }
+      } catch {
+        continue; // Skip single unreadable entry instead of failing entire book
       }
       if (!decodedBytes) continue;
       if (isText) files[name] = decoder.decode(decodedBytes);
@@ -1104,7 +1147,8 @@
   }
 
   function resolveZipPath(baseDir, href) {
-    const cleanHref = decodeURIComponent((href || '').split('#')[0]);
+    let cleanHref = (href || '').split('#')[0].split('?')[0].replace(/\\/g, '/');
+    try { cleanHref = decodeURIComponent(cleanHref); } catch {}
     const parts = (baseDir + cleanHref).split('/');
     const out = [];
     for (const p of parts) {
@@ -1113,6 +1157,41 @@
       else out.push(p);
     }
     return out.join('/');
+  }
+
+  function findZipKey(map, target) {
+    if (!target) return null;
+    if (map[target]) return target;
+    const lower = target.toLowerCase();
+    const keys = Object.keys(map);
+    const exactCI = keys.find((k) => k.toLowerCase() === lower);
+    if (exactCI) return exactCI;
+    let decodedLower = lower;
+    try { decodedLower = decodeURIComponent(lower); } catch {}
+    const decMatch = keys.find((k) => {
+      try { return decodeURIComponent(k).toLowerCase() === decodedLower; } catch { return false; }
+    });
+    if (decMatch) return decMatch;
+    const base = target.split('/').pop().toLowerCase();
+    return keys.find((k) => k.split('/').pop().toLowerCase() === base) || null;
+  }
+
+  function extractImageHrefFromXhtml(xhtmlText, xhtmlPath) {
+    try {
+      const parser = new DOMParser();
+      const doc = parser.parseFromString(xhtmlText, 'text/html');
+      const dir = xhtmlPath.includes('/') ? xhtmlPath.slice(0, xhtmlPath.lastIndexOf('/') + 1) : '';
+      const img = doc.querySelector('img[src]');
+      if (img) return resolveZipPath(dir, img.getAttribute('src'));
+      const svgImg = doc.querySelector('image');
+      if (svgImg) {
+        const href = svgImg.getAttribute('href') || svgImg.getAttribute('xlink:href') || svgImg.getAttributeNS('http://www.w3.org/1999/xlink', 'href');
+        if (href) return resolveZipPath(dir, href);
+      }
+      const match = xhtmlText.match(/(?:src|href)=["']([^"']+\.(?:jpe?g|png|webp|gif))["']/i);
+      if (match) return resolveZipPath(dir, match[1]);
+    } catch {}
+    return null;
   }
 
   async function parseEpubFile(file) {
@@ -1124,6 +1203,7 @@
     let author = 'Imported Author';
     let spinePaths = [];
     let coverDataUrl = null;
+    let coverKey = null;
 
     if (opfPath) {
       const opfDir = opfPath.includes('/') ? opfPath.slice(0, opfPath.lastIndexOf('/') + 1) : '';
@@ -1133,41 +1213,94 @@
       if (tEl && tEl.textContent.trim()) title = tEl.textContent.trim();
       if (aEl && aEl.textContent.trim()) author = aEl.textContent.trim();
 
-      const items = Array.from(doc.getElementsByTagName('item'));
+      const items = Array.from(doc.getElementsByTagNameNS('*', 'item'));
       const manifest = {};
-      let coverHref = null;
+      const manifestMedia = {};
+      const coverCandidates = [];
 
-      // EPUB 2 cover meta
-      const metaCover = Array.from(doc.getElementsByTagName('meta')).find(
-        (m) => m.getAttribute('name') === 'cover'
+      // EPUB 2 <meta name="cover" content="id">
+      const metaCover = Array.from(doc.getElementsByTagNameNS('*', 'meta')).find(
+        (m) => (m.getAttribute('name') || '').toLowerCase() === 'cover'
       );
       const coverId = metaCover ? metaCover.getAttribute('content') : null;
 
       items.forEach((it) => {
-        const id = it.getAttribute('id');
-        const href = it.getAttribute('href');
+        const id = it.getAttribute('id') || '';
+        const href = it.getAttribute('href') || '';
+        const media = (it.getAttribute('media-type') || '').toLowerCase();
+        const props = (it.getAttribute('properties') || '').toLowerCase();
         const full = resolveZipPath(opfDir, href);
         manifest[id] = full;
-        const props = it.getAttribute('properties') || '';
-        if (props.includes('cover-image') || (coverId && id === coverId)) {
-          coverHref = full;
+        manifestMedia[id] = media;
+
+        if (props.includes('cover-image')) coverCandidates.unshift(full);
+        if (coverId && id === coverId) coverCandidates.push(full);
+        if (media.startsWith('image/') && /cover/i.test(id + ' ' + href)) coverCandidates.push(full);
+      });
+
+      // EPUB 2 <guide><reference type="cover" href="...">
+      Array.from(doc.getElementsByTagNameNS('*', 'reference')).forEach((ref) => {
+        if ((ref.getAttribute('type') || '').toLowerCase().includes('cover')) {
+          const refPath = resolveZipPath(opfDir, ref.getAttribute('href') || '');
+          coverCandidates.push(refPath);
         }
       });
 
-      // Fallback: match filename containing "cover"
-      if (!coverHref || !binaries[coverHref]) {
-        coverHref = Object.keys(binaries).find((k) => /cover/i.test(k)) || null;
-      }
-      if (coverHref && binaries[coverHref]) {
-        const mime = /\.png$/i.test(coverHref) ? 'image/png' : /\.webp$/i.test(coverHref) ? 'image/webp' : 'image/jpeg';
-        coverDataUrl = await resizeImageToDataUrl(new Blob([binaries[coverHref]], { type: mime }));
+      // Also build spine list
+      spinePaths = Array.from(doc.getElementsByTagNameNS('*', 'itemref'))
+        .map((r) => findZipKey(files, manifest[r.getAttribute('idref')]))
+        .filter(Boolean);
+
+      // Check the very first spine page too (many EPUBs put the cover inside page 1)
+      if (spinePaths[0] && /cover|title/i.test(spinePaths[0])) {
+        coverCandidates.push(spinePaths[0]);
       }
 
-      spinePaths = Array.from(doc.getElementsByTagName('itemref'))
-        .map((r) => manifest[r.getAttribute('idref')])
-        .filter((p) => p && files[p]);
+      // Resolve candidates (direct image OR XHTML/SVG wrapper pointing to image)
+      for (const cand of coverCandidates) {
+        const bKey = findZipKey(binaries, cand);
+        if (bKey) { coverKey = bKey; break; }
+        const fKey = findZipKey(files, cand);
+        if (fKey) {
+          const nested = extractImageHrefFromXhtml(files[fKey], fKey);
+          const nestedKey = findZipKey(binaries, nested);
+          if (nestedKey) { coverKey = nestedKey; break; }
+        }
+      }
+
+      // Fallback 1: check first spine page even if not named "cover"
+      if (!coverKey && spinePaths[0]) {
+        const nested = extractImageHrefFromXhtml(files[spinePaths[0]], spinePaths[0]);
+        const nestedKey = findZipKey(binaries, nested);
+        if (nestedKey) coverKey = nestedKey;
+      }
     } else {
       spinePaths = Object.keys(files).filter((k) => /\.(xhtml|html|htm)$/i.test(k)).sort();
+    }
+
+    // Fallback 2: any image entry whose name contains "cover"
+    if (!coverKey) {
+      coverKey = Object.keys(binaries).find((k) => /cover/i.test(k)) || null;
+    }
+
+    // Fallback 3: largest image in the archive (> 12 KB) — catches unnamed cover artwork (e.g. Image0001.jpg)
+    if (!coverKey) {
+      let bestKey = null;
+      let bestSize = 12000;
+      for (const [k, data] of Object.entries(binaries)) {
+        if (data && data.length > bestSize) {
+          bestSize = data.length;
+          bestKey = k;
+        }
+      }
+      coverKey = bestKey;
+    }
+
+    if (coverKey && binaries[coverKey]) {
+      const mime = detectImageMime(binaries[coverKey], coverKey);
+      const blob = new Blob([binaries[coverKey]], { type: mime });
+      coverDataUrl = await resizeImageToDataUrl(blob);
+      if (!coverDataUrl) coverDataUrl = await bytesToDataUrl(binaries[coverKey], mime);
     }
 
     const chapters = [];
@@ -1201,6 +1334,7 @@
     const status = document.getElementById('import-status');
     status.classList.remove('hidden', 'error');
     let added = 0;
+    let coversFound = 0;
     let firstAddedId = null;
 
     for (let i = 0; i < files.length; i++) {
@@ -1253,6 +1387,7 @@
           chapters
         };
 
+        if (coverDataUrl) coversFound++;
         customBooksMem.push(book);
         await idbPutBook(book);
         state.offlineIds.push(book.id);
@@ -1271,7 +1406,7 @@
     }
     saveState();
     renderLibrary();
-    status.textContent = `✓ Added ${added} book${added === 1 ? '' : 's'} to your library!`;
+    status.textContent = `✓ Added ${added} book${added === 1 ? '' : 's'} (${coversFound}/${added} cover${coversFound === 1 ? '' : 's'} extracted).`;
     showToast(`Imported ${added} book${added === 1 ? '' : 's'} ✓`);
   }
 
