@@ -1,4 +1,4 @@
-const CACHE_NAME = 'wizardly-books-v2';
+const CACHE_NAME = 'wizardly-books-v3';
 const ASSETS = [
   './',
   './index.html',

@@ -14,7 +14,7 @@
   <link rel="preconnect" href="https://fonts.googleapis.com" />
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
   <link href="https://fonts.googleapis.com/css2?family=Cinzel:wght@500;600;700&family=EB+Garamond:ital,wght@0,400;0,500;0,600;0,700;1,400&family=Inter:wght@400;500;600&display=swap" rel="stylesheet" />
-  <link rel="stylesheet" href="./styles.css?v=2" />
+  <link rel="stylesheet" href="./styles.css?v=3" />
 </head>
 <body>
   <div id="app" class="app-shell">
@@ -161,13 +161,21 @@
                   <p id="spine-detail-desc"></p>
                 </div>
               </div>
-              <button id="btn-open-selected" class="cta-crimson">
-                <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">
-                  <path d="M2 5h6a4 4 0 0 1 4 4v11a3 3 0 0 0-3-3H2z" />
-                  <path d="M22 5h-6a4 4 0 0 0-4 4v11a3 3 0 0 1 3-3h7z" />
-                </svg>
-                <span>Open Book</span>
-              </button>
+              <div class="spine-detail-actions">
+                <button id="btn-open-selected" class="cta-crimson">
+                  <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">
+                    <path d="M2 5h6a4 4 0 0 1 4 4v11a3 3 0 0 0-3-3H2z" />
+                    <path d="M22 5h-6a4 4 0 0 0-4 4v11a3 3 0 0 1 3-3h7z" />
+                  </svg>
+                  <span>Open Book</span>
+                </button>
+                <button id="btn-edit-selected" class="icon-circle edit-spine-btn" title="Edit title, cover & spine" aria-label="Edit book details">
+                  <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">
+                    <path d="M12 20h9" />
+                    <path d="M16.5 3.5a2.1 2.1 0 0 1 3 3L7 19l-4 1 1-4z" />
+                  </svg>
+                </button>
+              </div>
             </div>
           </div>
         </section>
@@ -450,10 +458,10 @@
   </div>
 
   <!-- ==================== IMPORT BOOK MODAL ==================== -->
-  <div id="import-modal" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-label="Import your own book">
+  <div id="import-modal" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-label="Import your own books">
     <div class="modal-sheet compact-sheet">
       <div class="modal-head">
-        <h2>IMPORT YOUR OWN BOOK</h2>
+        <h2>IMPORT YOUR BOOKS</h2>
         <button class="close-circle" data-close="import-modal" aria-label="Close import">
           <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round">
             <path d="M18 6L6 18M6 6l12 12" />
@@ -462,21 +470,34 @@
       </div>
 
       <p class="import-desc">
-        Load any legally owned <strong>.epub</strong>, <strong>.txt</strong>, <strong>.md</strong>, or <strong>.json</strong> file straight into your private browser library—complete with clothbound spine, chapter detection, drop caps, offline reading, and streak tracking. Nothing leaves your device.
+        Select <strong>1 or all 7</strong> of your legally owned <strong>.epub</strong>, <strong>.txt</strong>, <strong>.md</strong>, or <strong>.json</strong> files at once. Files auto-sort by number, extract embedded EPUB covers automatically, and stay <strong>100% private on your device</strong> (stored in IndexedDB for large novels).
       </p>
 
       <label id="import-dropzone" class="dropzone">
-        <input id="import-file-input" type="file" accept=".epub,.txt,.md,.json" hidden />
+        <input id="import-file-input" type="file" accept=".epub,.txt,.md,.json" multiple hidden />
         <svg viewBox="0 0 24 24" width="28" height="28" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round">
           <path d="M4 19.5A2.5 2.5 0 0 1 6.5 17H20" />
           <path d="M6.5 2H20v20H6.5A2.5 2.5 0 0 1 4 19.5v-15A2.5 2.5 0 0 1 6.5 2z" />
           <path d="M12 7v6M9 10l3-3 3 3" />
         </svg>
-        <span class="dropzone-title">Choose a book file</span>
-        <span class="dropzone-sub">EPUB, TXT, Markdown, or JSON</span>
+        <span class="dropzone-title">Choose 1 or multiple book files</span>
+        <span class="dropzone-sub">EPUB (with cover art), TXT, Markdown, or JSON</span>
       </label>
 
       <div id="import-status" class="import-status hidden"></div>
+
+      <div class="sheet-divider"></div>
+
+      <label class="toggle-row" for="chk-hide-demo">
+        <div>
+          <div class="micro-label">HIDE DEMO SERIES</div>
+          <div class="setting-sub">Show only your imported books</div>
+        </div>
+        <span class="switch">
+          <input id="chk-hide-demo" type="checkbox" />
+          <span class="switch-slider"></span>
+        </span>
+      </label>
 
       <div class="sheet-divider"></div>
       <div class="sheet-section-inline">
@@ -493,10 +514,82 @@
     </div>
   </div>
 
+  <!-- ==================== EDIT BOOK DETAILS MODAL ==================== -->
+  <div id="edit-book-modal" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-label="Edit book details and cover">
+    <div class="modal-sheet compact-sheet">
+      <div class="modal-head">
+        <h2>EDIT BOOK &amp; COVER</h2>
+        <button class="close-circle" data-close="edit-book-modal" aria-label="Close editor">
+          <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round">
+            <path d="M18 6L6 18M6 6l12 12" />
+          </svg>
+        </button>
+      </div>
+
+      <div class="edit-cover-row">
+        <div id="edit-cover-preview" class="edit-cover-preview"></div>
+        <div class="edit-cover-actions">
+          <div class="micro-label">BOOK COVER</div>
+          <p class="setting-sub">Upload any cover photo from your phone or computer.</p>
+          <label class="pill-btn edit-upload-btn">
+            <input id="edit-cover-input" type="file" accept="image/*" hidden />
+            <span>Upload Cover</span>
+          </label>
+          <button id="btn-clear-cover" type="button" class="text-link-subtle hidden">Remove cover image</button>
+        </div>
+      </div>
+
+      <form id="edit-book-form" class="edit-book-form">
+        <label class="field-group">
+          <span class="micro-label">SHORT TITLE (GRID &amp; HERO)</span>
+          <input id="edit-short-title" type="text" maxlength="48" required />
+        </label>
+
+        <label class="field-group">
+          <span class="micro-label">FULL TITLE (SHELF PREVIEW)</span>
+          <input id="edit-full-title" type="text" maxlength="120" />
+        </label>
+
+        <div class="field-row-2">
+          <label class="field-group">
+            <span class="micro-label">AUTHOR</span>
+            <input id="edit-author" type="text" maxlength="60" />
+          </label>
+          <label class="field-group">
+            <span class="micro-label">BOOK #</span>
+            <input id="edit-number" type="number" min="1" max="99" />
+          </label>
+        </div>
+
+        <label class="field-group">
+          <span class="micro-label">SPINE LABEL</span>
+          <input id="edit-spine-title" type="text" maxlength="26" />
+        </label>
+
+        <div class="field-group">
+          <span class="micro-label">SPINE COLOR</span>
+          <div class="color-swatches-row">
+            <button type="button" class="color-dot" data-color="#7A2024" style="background:#7A2024" aria-label="Crimson"></button>
+            <button type="button" class="color-dot" data-color="#1B4D42" style="background:#1B4D42" aria-label="Emerald"></button>
+            <button type="button" class="color-dot" data-color="#223552" style="background:#223552" aria-label="Navy"></button>
+            <button type="button" class="color-dot" data-color="#7D4618" style="background:#7D4618" aria-label="Amber"></button>
+            <button type="button" class="color-dot" data-color="#1B3E6B" style="background:#1B3E6B" aria-label="Royal Blue"></button>
+            <button type="button" class="color-dot" data-color="#2C3F28" style="background:#2C3F28" aria-label="Forest"></button>
+            <button type="button" class="color-dot" data-color="#2E261E" style="background:#2E261E" aria-label="Espresso"></button>
+            <input id="edit-spine-color" type="color" value="#7A2024" class="color-picker-native" aria-label="Custom spine color" />
+          </div>
+        </div>
+
+        <button type="submit" class="cta-crimson" style="margin-top:8px">Save Changes</button>
+        <button id="btn-edit-delete" type="button" class="text-danger-btn hidden" style="text-align:center;width:100%">Remove imported book</button>
+      </form>
+    </div>
+  </div>
+
   <!-- Toast feedback -->
   <div id="toast" class="toast hidden" role="status" aria-live="polite"></div>
 
   <script src="./data/books.js"></script>
-  <script src="./app.js?v=2"></script>
+  <script src="./app.js?v=3"></script>
 </body>
 </html>

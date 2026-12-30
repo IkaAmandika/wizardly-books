@@ -122,12 +122,100 @@
     return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
   }
 
+  // ---------- IndexedDB for Large Imported Books & Custom Covers ----------
+  const IDB_NAME = 'wizardly_books_idb';
+  const IDB_VERSION = 1;
+  let idbPromise = null;
+  let customBooksMem = [];
+  let bookOverridesMem = {};
+
+  function openIDB() {
+    if (idbPromise) return idbPromise;
+    idbPromise = new Promise((resolve, reject) => {
+      if (!('indexedDB' in window)) return reject(new Error('IndexedDB unavailable'));
+      const req = indexedDB.open(IDB_NAME, IDB_VERSION);
+      req.onupgradeneeded = (e) => {
+        const db = e.target.result;
+        if (!db.objectStoreNames.contains('books')) db.createObjectStore('books', { keyPath: 'id' });
+        if (!db.objectStoreNames.contains('meta')) db.createObjectStore('meta', { keyPath: 'key' });
+      };
+      req.onsuccess = () => resolve(req.result);
+      req.onerror = () => reject(req.error);
+    });
+    return idbPromise;
+  }
+
+  async function idbPutBook(book) {
+    try {
+      const db = await openIDB();
+      await new Promise((resolve, reject) => {
+        const tx = db.transaction('books', 'readwrite');
+        tx.objectStore('books').put(book);
+        tx.oncomplete = resolve;
+        tx.onerror = () => reject(tx.error);
+      });
+    } catch { /* fallback stays in memory */ }
+  }
+
+  async function idbDeleteBook(id) {
+    try {
+      const db = await openIDB();
+      await new Promise((resolve, reject) => {
+        const tx = db.transaction('books', 'readwrite');
+        tx.objectStore('books').delete(id);
+        tx.oncomplete = resolve;
+        tx.onerror = () => reject(tx.error);
+      });
+    } catch {}
+  }
+
+  async function idbGetAllBooks() {
+    try {
+      const db = await openIDB();
+      return await new Promise((resolve, reject) => {
+        const tx = db.transaction('books', 'readonly');
+        const req = tx.objectStore('books').getAll();
+        req.onsuccess = () => resolve(req.result || []);
+        req.onerror = () => reject(req.error);
+      });
+    } catch {
+      return [];
+    }
+  }
+
+  async function idbSaveOverrides(overrides) {
+    try {
+      const db = await openIDB();
+      await new Promise((resolve, reject) => {
+        const tx = db.transaction('meta', 'readwrite');
+        tx.objectStore('meta').put({ key: 'overrides', value: overrides });
+        tx.oncomplete = resolve;
+        tx.onerror = () => reject(tx.error);
+      });
+    } catch {}
+  }
+
+  async function idbLoadOverrides() {
+    try {
+      const db = await openIDB();
+      return await new Promise((resolve, reject) => {
+        const tx = db.transaction('meta', 'readonly');
+        const req = tx.objectStore('meta').get('overrides');
+        req.onsuccess = () => resolve((req.result && req.result.value) || {});
+        req.onerror = () => reject(req.error);
+      });
+    } catch {
+      return {};
+    }
+  }
+
   function defaultState() {
     return {
       profileName: 'Toby Lark',
       activeBookId: 'vol-1',
       selectedSpineId: 'vol-1',
       viewMode: 'covers', // 'covers' | 'spines'
+      hideDemoBooks: false,
       dailyGoalMin: 15,
       streakDays: 1,
       lastStreakDate: todayKey(),
@@ -137,10 +225,9 @@
       readerFontSize: 19,
       readerMode: 'paged', // 'paged' | 'scroll'
       offlineIds: ['vol-1'],
-      progress: {}, // { [bookId]: { chapterIdx, pageIdx, visitedChapters: [] } }
-      bookmarks: [], // [{ id, bookId, chapterIdx, pageIdx, label, createdAt }]
-      journal: [], // [{ id, text, bookTitle, date }]
-      customBooks: []
+      progress: {}, // { [bookId]: { chapterIdx, pageIdx, completedChapters: [] } }
+      bookmarks: [],
+      journal: []
     };
   }
 
@@ -150,8 +237,12 @@
       const raw = localStorage.getItem(STORAGE_KEY);
       if (!raw) return defaultState();
       const parsed = JSON.parse(raw);
+      // Migrate legacy localStorage customBooks cleanly
+      if (Array.isArray(parsed.customBooks) && parsed.customBooks.length) {
+        customBooksMem = parsed.customBooks;
+        delete parsed.customBooks;
+      }
       const merged = { ...defaultState(), ...parsed };
-      // Reset today's counter if a new calendar day started
       if (merged.lastReadDate !== todayKey()) {
         const yesterday = new Date(Date.now() - 86400000);
         const yKey = `${yesterday.getFullYear()}-${String(yesterday.getMonth() + 1).padStart(2, '0')}-${String(yesterday.getDate()).padStart(2, '0')}`;
@@ -169,19 +260,30 @@
 
   function saveState() {
     try {
-      localStorage.setItem(STORAGE_KEY, JSON.stringify(state));
+      const lean = { ...state };
+      delete lean.customBooks;
+      localStorage.setItem(STORAGE_KEY, JSON.stringify(lean));
     } catch {
-      showToast('Storage almost full — try removing a large imported book.');
+      showToast('Storage almost full — try removing unused data.');
     }
   }
 
   // ---------- Helpers ----------
+  function applyOverride(book) {
+    const ov = bookOverridesMem[book.id];
+    if (!ov) return book;
+    return { ...book, ...ov };
+  }
+
   function allBooks() {
-    return [...(window.WIZARDLY_DEFAULT_BOOKS || []), ...(state.customBooks || [])];
+    const demo = state.hideDemoBooks ? [] : (window.WIZARDLY_DEFAULT_BOOKS || []).map(applyOverride);
+    const custom = [...customBooksMem].sort((a, b) => (a.number || 0) - (b.number || 0)).map(applyOverride);
+    return [...demo, ...custom];
   }
 
   function getBook(id) {
-    return allBooks().find((b) => b.id === id) || allBooks()[0];
+    const list = allBooks();
+    return list.find((b) => b.id === id) || list[0] || (window.WIZARDLY_DEFAULT_BOOKS || [])[0];
   }
 
   function countWords(text) {
@@ -307,8 +409,9 @@
       : `<div style="position:absolute;inset:0;background:linear-gradient(160deg, ${book.spineColor || '#4A2B26'} 0%, #1F1915 100%)"></div>`;
 
     const short = book.shortTitle.toUpperCase();
+    const isCustomArt = Boolean(book.customCover);
     return `
-      <div class="book-jacket ${size === 'mini' ? 'size-mini' : ''}" style="${style}">
+      <div class="book-jacket ${size === 'mini' ? 'size-mini' : ''} ${isCustomArt ? 'has-custom-cover' : ''}" style="${style}">
         ${imgOrBg}
         <div class="jacket-overlay">
           <div class="jacket-author">${escapeHtml(book.author || 'Briarwell')}</div>
@@ -322,6 +425,49 @@
   // ---------- Render Library ----------
   function renderLibrary() {
     const books = allBooks();
+
+    // Avatar initials
+    const initials = (state.profileName || 'TL')
+      .split(/\s+/)
+      .map((s) => s[0])
+      .join('')
+      .slice(0, 2)
+      .toUpperCase();
+    document.getElementById('avatar-initials').textContent = initials || 'WB';
+    document.getElementById('pill-streak-val').textContent = `${state.streakDays}d`;
+
+    // Toggle buttons
+    document.getElementById('toggle-covers').classList.toggle('active', state.viewMode === 'covers');
+    document.getElementById('toggle-covers').setAttribute('aria-selected', String(state.viewMode === 'covers'));
+    document.getElementById('toggle-spines').classList.toggle('active', state.viewMode === 'spines');
+    document.getElementById('toggle-spines').setAttribute('aria-selected', String(state.viewMode === 'spines'));
+    document.getElementById('covers-grid').classList.toggle('hidden', state.viewMode !== 'covers');
+    document.getElementById('spines-panel').classList.toggle('hidden', state.viewMode !== 'spines');
+
+    // Empty library state (when demo series hidden and no custom books yet)
+    if (!books.length) {
+      document.getElementById('continue-card').classList.add('hidden');
+      document.getElementById('journey-label').textContent = 'SERIES JOURNEY · 0 OF 0 FINISHED';
+      document.getElementById('journey-summary').textContent = '0.0% · 0 words · ';
+      document.getElementById('journey-segments').innerHTML = '';
+      document.getElementById('covers-grid').classList.remove('hidden');
+      document.getElementById('spines-panel').classList.add('hidden');
+      document.getElementById('covers-grid').innerHTML = `
+        <div class="empty-library-card">
+          <h3>Your Shelf Is Ready</h3>
+          <p>Import your <strong>.epub</strong>, <strong>.txt</strong>, <strong>.md</strong>, or <strong>.json</strong> books to fill your library, or turn the demo series back on.</p>
+          <button type="button" class="cta-crimson cta-inline" id="btn-empty-import">＋ Import Books</button>
+        </div>
+      `;
+      const btnEmpty = document.getElementById('btn-empty-import');
+      if (btnEmpty) btnEmpty.addEventListener('click', () => openModal('import-modal'));
+      return;
+    }
+
+    document.getElementById('continue-card').classList.remove('hidden');
+    if (!books.some((b) => b.id === state.activeBookId)) {
+      state.activeBookId = books[0].id;
+    }
     const activeBook = getBook(state.activeBookId);
     const activeProg = getProgress(activeBook.id);
     const activeCh = activeBook.chapters[activeProg.chapterIdx] || activeBook.chapters[0];
@@ -334,18 +480,6 @@
           WORDS_PER_MIN
       )
     );
-
-    // Avatar initials
-    const initials = (state.profileName || 'TL')
-      .split(/\s+/)
-      .map((s) => s[0])
-      .join('')
-      .slice(0, 2)
-      .toUpperCase();
-    document.getElementById('avatar-initials').textContent = initials || 'WB';
-
-    // Streak pill
-    document.getElementById('pill-streak-val').textContent = `${state.streakDays}d`;
 
     // Hero continue reading card
     document.getElementById('hero-cover-wrap').innerHTML = renderJacketHTML(activeBook, 'mini');
@@ -383,14 +517,6 @@
       })
       .join('');
 
-    // Toggle buttons
-    document.getElementById('toggle-covers').classList.toggle('active', state.viewMode === 'covers');
-    document.getElementById('toggle-covers').setAttribute('aria-selected', String(state.viewMode === 'covers'));
-    document.getElementById('toggle-spines').classList.toggle('active', state.viewMode === 'spines');
-    document.getElementById('toggle-spines').setAttribute('aria-selected', String(state.viewMode === 'spines'));
-    document.getElementById('covers-grid').classList.toggle('hidden', state.viewMode !== 'covers');
-    document.getElementById('spines-panel').classList.toggle('hidden', state.viewMode !== 'spines');
-
     // Covers Grid
     document.getElementById('covers-grid').innerHTML = books
       .map((b) => {
@@ -402,6 +528,12 @@
           <article class="volume-card" data-open-book="${b.id}" tabindex="0" role="button" aria-label="Open ${escapeHtml(b.shortTitle)}">
             <div style="position:relative">
               ${renderJacketHTML(b)}
+              <button class="vol-edit-btn" data-edit-book="${b.id}" title="Edit title, cover & spine" aria-label="Edit book">
+                <svg viewBox="0 0 24 24" width="12" height="12" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round">
+                  <path d="M12 20h9" />
+                  <path d="M16.5 3.5a2.1 2.1 0 0 1 3 3L7 19l-4 1 1-4z" />
+                </svg>
+              </button>
               ${b.custom ? `<button class="vol-delete-btn" data-delete-book="${b.id}" title="Remove imported book" aria-label="Remove book">×</button>` : ''}
             </div>
             <div class="vol-card-kicker">BOOK ${b.number} · ${b.chapters.length} CH · ${dur}</div>
@@ -422,6 +554,7 @@
   }
 
   function renderSpinesShelf(books) {
+    if (!books.length) return;
     if (!books.some((b) => b.id === state.selectedSpineId)) {
       state.selectedSpineId = books[0].id;
     }
@@ -896,11 +1029,32 @@
     return chapters;
   }
 
-  // Minimal zero-dependency ZIP/EPUB extractor using DecompressionStream
+  // Resize any cover image blob/file cleanly so it stays crisp and fast on phones
+  function resizeImageToDataUrl(blobOrFile, maxW = 520, maxH = 780) {
+    return new Promise((resolve) => {
+      const url = URL.createObjectURL(blobOrFile);
+      const img = new Image();
+      img.onload = () => {
+        const scale = Math.min(1, maxW / img.width, maxH / img.height);
+        const canvas = document.createElement('canvas');
+        canvas.width = Math.max(1, Math.round(img.width * scale));
+        canvas.height = Math.max(1, Math.round(img.height * scale));
+        canvas.getContext('2d').drawImage(img, 0, 0, canvas.width, canvas.height);
+        URL.revokeObjectURL(url);
+        resolve(canvas.toDataURL('image/jpeg', 0.82));
+      };
+      img.onerror = () => {
+        URL.revokeObjectURL(url);
+        resolve(null);
+      };
+      img.src = url;
+    });
+  }
+
+  // Minimal zero-dependency ZIP/EPUB extractor using DecompressionStream (supports text + cover images)
   async function extractZipEntries(arrayBuffer) {
     const view = new DataView(arrayBuffer);
     const bytes = new Uint8Array(arrayBuffer);
-    // Find End of Central Directory signature 0x06054b50
     let eocd = -1;
     for (let i = bytes.length - 22; i >= Math.max(0, bytes.length - 65558); i--) {
       if (view.getUint32(i, true) === 0x06054b50) { eocd = i; break; }
@@ -910,6 +1064,7 @@
     let cdOffset = view.getUint32(eocd + 16, true);
     const decoder = new TextDecoder();
     const files = {};
+    const binaries = {};
 
     for (let i = 0; i < totalEntries; i++) {
       if (view.getUint32(cdOffset, true) !== 0x02014b50) break;
@@ -922,34 +1077,53 @@
       const name = decoder.decode(bytes.subarray(cdOffset + 46, cdOffset + 46 + nameLen));
       cdOffset += 46 + nameLen + extraLen + commentLen;
 
-      if (!/\.(xml|opf|xhtml|html|htm)$/i.test(name)) continue;
+      const isText = /\.(xml|opf|xhtml|html|htm)$/i.test(name);
+      const isImg = /\.(jpe?g|png|webp)$/i.test(name);
+      if (!isText && !isImg) continue;
+
       const lNameLen = view.getUint16(localOff + 26, true);
       const lExtraLen = view.getUint16(localOff + 28, true);
       const dataStart = localOff + 30 + lNameLen + lExtraLen;
       const raw = bytes.subarray(dataStart, dataStart + compSize);
 
+      let decodedBytes = null;
       if (method === 0) {
-        files[name] = decoder.decode(raw);
+        decodedBytes = raw;
       } else if (method === 8 && typeof DecompressionStream !== 'undefined') {
         const ds = new DecompressionStream('deflate-raw');
         const writer = ds.writable.getWriter();
         writer.write(raw);
         writer.close();
-        const text = await new Response(ds.readable).text();
-        files[name] = text;
+        decodedBytes = new Uint8Array(await new Response(ds.readable).arrayBuffer());
       }
+      if (!decodedBytes) continue;
+      if (isText) files[name] = decoder.decode(decodedBytes);
+      else binaries[name] = decodedBytes;
     }
-    return files;
+    return { files, binaries };
+  }
+
+  function resolveZipPath(baseDir, href) {
+    const cleanHref = decodeURIComponent((href || '').split('#')[0]);
+    const parts = (baseDir + cleanHref).split('/');
+    const out = [];
+    for (const p of parts) {
+      if (!p || p === '.') continue;
+      if (p === '..') out.pop();
+      else out.push(p);
+    }
+    return out.join('/');
   }
 
   async function parseEpubFile(file) {
     const buf = await file.arrayBuffer();
-    const files = await extractZipEntries(buf);
+    const { files, binaries } = await extractZipEntries(buf);
     const opfPath = Object.keys(files).find((k) => k.toLowerCase().endsWith('.opf'));
     const parser = new DOMParser();
     let title = file.name.replace(/\.epub$/i, '');
     let author = 'Imported Author';
     let spinePaths = [];
+    let coverDataUrl = null;
 
     if (opfPath) {
       const opfDir = opfPath.includes('/') ? opfPath.slice(0, opfPath.lastIndexOf('/') + 1) : '';
@@ -959,10 +1133,36 @@
       if (tEl && tEl.textContent.trim()) title = tEl.textContent.trim();
       if (aEl && aEl.textContent.trim()) author = aEl.textContent.trim();
 
+      const items = Array.from(doc.getElementsByTagName('item'));
       const manifest = {};
-      Array.from(doc.getElementsByTagName('item')).forEach((it) => {
-        manifest[it.getAttribute('id')] = opfDir + it.getAttribute('href');
+      let coverHref = null;
+
+      // EPUB 2 cover meta
+      const metaCover = Array.from(doc.getElementsByTagName('meta')).find(
+        (m) => m.getAttribute('name') === 'cover'
+      );
+      const coverId = metaCover ? metaCover.getAttribute('content') : null;
+
+      items.forEach((it) => {
+        const id = it.getAttribute('id');
+        const href = it.getAttribute('href');
+        const full = resolveZipPath(opfDir, href);
+        manifest[id] = full;
+        const props = it.getAttribute('properties') || '';
+        if (props.includes('cover-image') || (coverId && id === coverId)) {
+          coverHref = full;
+        }
       });
+
+      // Fallback: match filename containing "cover"
+      if (!coverHref || !binaries[coverHref]) {
+        coverHref = Object.keys(binaries).find((k) => /cover/i.test(k)) || null;
+      }
+      if (coverHref && binaries[coverHref]) {
+        const mime = /\.png$/i.test(coverHref) ? 'image/png' : /\.webp$/i.test(coverHref) ? 'image/webp' : 'image/jpeg';
+        coverDataUrl = await resizeImageToDataUrl(new Blob([binaries[coverHref]], { type: mime }));
+      }
+
       spinePaths = Array.from(doc.getElementsByTagName('itemref'))
         .map((r) => manifest[r.getAttribute('idref')])
         .filter((p) => p && files[p]);
@@ -989,68 +1189,125 @@
       });
     });
     if (!chapters.length) throw new Error('No readable text chapters found inside this EPUB.');
-    return { title, author, chapters };
+    return { title, author, chapters, coverDataUrl };
   }
 
-  async function handleFileImport(file) {
+  async function handleBatchImport(fileList) {
+    const files = Array.from(fileList || []).sort((a, b) =>
+      a.name.localeCompare(b.name, undefined, { numeric: true, sensitivity: 'base' })
+    );
+    if (!files.length) return;
+
     const status = document.getElementById('import-status');
     status.classList.remove('hidden', 'error');
-    status.textContent = `Importing "${file.name}"…`;
+    let added = 0;
+    let firstAddedId = null;
 
-    try {
-      const ext = file.name.split('.').pop().toLowerCase();
-      let title = file.name.replace(/\.[^.]+$/, '');
-      let author = 'Personal Library';
-      let chapters = [];
+    for (let i = 0; i < files.length; i++) {
+      const file = files[i];
+      status.textContent = `Importing ${i + 1} of ${files.length}: "${file.name}"…`;
+      try {
+        const ext = file.name.split('.').pop().toLowerCase();
+        let title = file.name.replace(/\.[^.]+$/, '');
+        let author = 'Personal Library';
+        let chapters = [];
+        let coverDataUrl = null;
 
-      if (ext === 'epub') {
-        const parsed = await parseEpubFile(file);
-        title = parsed.title;
-        author = parsed.author;
-        chapters = parsed.chapters;
-      } else if (ext === 'json') {
-        const parsed = JSON.parse(await file.text());
-        title = parsed.title || title;
-        author = parsed.author || author;
-        chapters = parsed.chapters || splitTextIntoChapters(JSON.stringify(parsed), title);
-      } else {
-        const txt = await file.text();
-        chapters = splitTextIntoChapters(txt, title);
+        if (ext === 'epub') {
+          const parsed = await parseEpubFile(file);
+          title = parsed.title;
+          author = parsed.author;
+          chapters = parsed.chapters;
+          coverDataUrl = parsed.coverDataUrl;
+        } else if (ext === 'json') {
+          const parsed = JSON.parse(await file.text());
+          title = parsed.title || title;
+          author = parsed.author || author;
+          chapters = parsed.chapters || splitTextIntoChapters(JSON.stringify(parsed), title);
+        } else {
+          const txt = await file.text();
+          chapters = splitTextIntoChapters(txt, title);
+        }
+
+        const existingCount = allBooks().length;
+        const num = existingCount + 1;
+        const color = CUSTOM_SPINE_COLORS[customBooksMem.length % CUSTOM_SPINE_COLORS.length];
+        const book = {
+          id: `custom-${Date.now()}-${i}`,
+          number: num,
+          roman: romanize(num),
+          shortTitle: title.slice(0, 34),
+          title,
+          spineTitle: title.slice(0, 18).toUpperCase(),
+          yearLabel: 'IMPORTED EDITION',
+          author,
+          cover: coverDataUrl,
+          customCover: Boolean(coverDataUrl),
+          spotSvg: 'star',
+          coverTheme: { topColor: 'rgba(20,16,12,0.45)', titleColor: '#F6E0A0', accentColor: '#FFF', subColor: '#EFE4CC' },
+          spineColor: color,
+          spineHeight: 222 + (num % 3) * 12,
+          spineWidth: 44 + (num % 3) * 4,
+          custom: true,
+          description: `Imported locally from ${file.name} (${chapters.length} chapter${chapters.length === 1 ? '' : 's'}).`,
+          chapters
+        };
+
+        customBooksMem.push(book);
+        await idbPutBook(book);
+        state.offlineIds.push(book.id);
+        if (!firstAddedId) firstAddedId = book.id;
+        added++;
+      } catch (err) {
+        status.classList.add('error');
+        status.textContent = `Could not import "${file.name}": ${err.message || 'Unsupported format.'}`;
+        return;
       }
-
-      const num = allBooks().length + 1;
-      const color = CUSTOM_SPINE_COLORS[state.customBooks.length % CUSTOM_SPINE_COLORS.length];
-      const book = {
-        id: `custom-${Date.now()}`,
-        number: num,
-        roman: romanize(num),
-        shortTitle: title.slice(0, 34),
-        title,
-        spineTitle: title.slice(0, 18).toUpperCase(),
-        yearLabel: 'IMPORTED EDITION',
-        author,
-        cover: null,
-        spotSvg: 'star',
-        coverTheme: { topColor: 'rgba(20,16,12,0.45)', titleColor: '#F6E0A0', accentColor: '#FFF', subColor: '#EFE4CC' },
-        spineColor: color,
-        spineHeight: 224 + (num % 3) * 12,
-        spineWidth: 46,
-        custom: true,
-        description: `Imported locally from ${file.name} (${chapters.length} chapter${chapters.length === 1 ? '' : 's'}).`,
-        chapters
-      };
-
-      state.customBooks.push(book);
-      state.offlineIds.push(book.id);
-      state.activeBookId = book.id;
-      saveState();
-      renderLibrary();
-      status.textContent = `✓ Added "${book.shortTitle}" (${chapters.length} chapters).`;
-      showToast(`Imported "${book.shortTitle}"`);
-    } catch (err) {
-      status.classList.add('error');
-      status.textContent = err.message || 'Could not parse this file.';
     }
+
+    if (firstAddedId) {
+      state.activeBookId = firstAddedId;
+      state.selectedSpineId = firstAddedId;
+    }
+    saveState();
+    renderLibrary();
+    status.textContent = `✓ Added ${added} book${added === 1 ? '' : 's'} to your library!`;
+    showToast(`Imported ${added} book${added === 1 ? '' : 's'} ✓`);
+  }
+
+  // ---------- Edit Book Details & Cover Upload ----------
+  let editingBookId = null;
+  let editingCoverTemp = undefined; // undefined = unchanged, null = cleared, string = new dataUrl
+
+  function refreshEditCoverPreview(book) {
+    const previewBook = {
+      ...book,
+      cover: editingCoverTemp === undefined ? book.cover : editingCoverTemp,
+      customCover: editingCoverTemp === undefined ? book.customCover : Boolean(editingCoverTemp),
+      spineColor: document.getElementById('edit-spine-color').value || book.spineColor
+    };
+    document.getElementById('edit-cover-preview').innerHTML = renderJacketHTML(previewBook, 'mini');
+    document.getElementById('btn-clear-cover').classList.toggle('hidden', !previewBook.cover);
+  }
+
+  function openEditBook(bookId) {
+    const book = getBook(bookId);
+    if (!book) return;
+    editingBookId = book.id;
+    editingCoverTemp = undefined;
+
+    document.getElementById('edit-short-title').value = book.shortTitle || '';
+    document.getElementById('edit-full-title').value = book.title || '';
+    document.getElementById('edit-author').value = book.author || '';
+    document.getElementById('edit-number').value = book.number || 1;
+    document.getElementById('edit-spine-title').value = book.spineTitle || '';
+    document.getElementById('edit-spine-color').value = book.spineColor || '#7A2024';
+    document.querySelectorAll('.color-dot').forEach((d) => {
+      d.classList.toggle('active', d.dataset.color.toLowerCase() === (book.spineColor || '').toLowerCase());
+    });
+    document.getElementById('btn-edit-delete').classList.toggle('hidden', !book.custom);
+    refreshEditCoverPreview(book);
+    document.getElementById('edit-book-modal').classList.remove('hidden');
   }
 
   // ---------- Modal Helpers ----------
@@ -1059,6 +1316,7 @@
     if (id === 'toc-modal') renderTocModal();
     if (id === 'import-modal') {
       document.getElementById('profile-name-input').value = state.profileName || '';
+      document.getElementById('chk-hide-demo').checked = Boolean(state.hideDemoBooks);
       document.getElementById('import-status').classList.add('hidden');
     }
     document.getElementById(id).classList.remove('hidden');
@@ -1066,6 +1324,20 @@
 
   function closeModal(id) {
     document.getElementById(id).classList.add('hidden');
+  }
+
+  async function removeCustomBook(id) {
+    customBooksMem = customBooksMem.filter((b) => b.id !== id);
+    await idbDeleteBook(id);
+    delete bookOverridesMem[id];
+    await idbSaveOverrides(bookOverridesMem);
+    state.offlineIds = state.offlineIds.filter((x) => x !== id);
+    const remaining = allBooks();
+    if (state.activeBookId === id) state.activeBookId = remaining[0] ? remaining[0].id : 'vol-1';
+    if (state.selectedSpineId === id) state.selectedSpineId = remaining[0] ? remaining[0].id : 'vol-1';
+    saveState();
+    renderLibrary();
+    showToast('Removed imported book.');
   }
 
   // ---------- Wire Event Listeners ----------
@@ -1093,15 +1365,18 @@
 
     // Delegated click inside covers grid
     document.getElementById('covers-grid').addEventListener('click', (e) => {
+      const editBtn = e.target.closest('[data-edit-book]');
+      if (editBtn) {
+        e.stopPropagation();
+        openEditBook(editBtn.dataset.editBook);
+        return;
+      }
       const delBtn = e.target.closest('[data-delete-book]');
       if (delBtn) {
         e.stopPropagation();
-        const id = delBtn.dataset.deleteBook;
-        state.customBooks = state.customBooks.filter((b) => b.id !== id);
-        if (state.activeBookId === id) state.activeBookId = 'vol-1';
-        saveState();
-        renderLibrary();
-        showToast('Removed imported book.');
+        if (confirm('Remove this imported book from your library?')) {
+          removeCustomBook(delBtn.dataset.deleteBook);
+        }
         return;
       }
       const saveBtn = e.target.closest('[data-save-book]');
@@ -1134,6 +1409,9 @@
 
     document.getElementById('btn-open-selected').addEventListener('click', () => {
       openBook(state.selectedSpineId);
+    });
+    document.getElementById('btn-edit-selected').addEventListener('click', () => {
+      openEditBook(state.selectedSpineId);
     });
 
     // Reader controls
@@ -1317,12 +1595,11 @@
       }
     });
 
-    // Importer
+    // Batch multi-file importer
     const fileInput = document.getElementById('import-file-input');
     const dz = document.getElementById('import-dropzone');
     fileInput.addEventListener('change', (e) => {
-      const f = e.target.files[0];
-      if (f) handleFileImport(f);
+      if (e.target.files && e.target.files.length) handleBatchImport(e.target.files);
       fileInput.value = '';
     });
     dz.addEventListener('dragover', (e) => { e.preventDefault(); dz.classList.add('dragover'); });
@@ -1330,8 +1607,91 @@
     dz.addEventListener('drop', (e) => {
       e.preventDefault();
       dz.classList.remove('dragover');
-      const f = e.dataTransfer.files[0];
-      if (f) handleFileImport(f);
+      if (e.dataTransfer.files && e.dataTransfer.files.length) handleBatchImport(e.dataTransfer.files);
+    });
+
+    // Hide demo series switch
+    document.getElementById('chk-hide-demo').addEventListener('change', (e) => {
+      state.hideDemoBooks = e.target.checked;
+      saveState();
+      renderLibrary();
+      showToast(state.hideDemoBooks ? 'Showing only your imported books.' : 'Demo series shown.');
+    });
+
+    // Edit book modal handlers
+    document.getElementById('edit-cover-input').addEventListener('change', async (e) => {
+      const f = e.target.files[0];
+      if (!f || !editingBookId) return;
+      const dataUrl = await resizeImageToDataUrl(f);
+      if (dataUrl) {
+        editingCoverTemp = dataUrl;
+        refreshEditCoverPreview(getBook(editingBookId));
+      }
+      e.target.value = '';
+    });
+
+    document.getElementById('btn-clear-cover').addEventListener('click', () => {
+      if (!editingBookId) return;
+      editingCoverTemp = null;
+      refreshEditCoverPreview(getBook(editingBookId));
+    });
+
+    document.querySelectorAll('.color-dot').forEach((dot) => {
+      dot.addEventListener('click', () => {
+        const col = dot.dataset.color;
+        document.getElementById('edit-spine-color').value = col;
+        document.querySelectorAll('.color-dot').forEach((d) => d.classList.toggle('active', d === dot));
+        if (editingBookId) refreshEditCoverPreview(getBook(editingBookId));
+      });
+    });
+
+    document.getElementById('edit-spine-color').addEventListener('input', (e) => {
+      const val = e.target.value.toLowerCase();
+      document.querySelectorAll('.color-dot').forEach((d) => d.classList.toggle('active', d.dataset.color.toLowerCase() === val));
+      if (editingBookId) refreshEditCoverPreview(getBook(editingBookId));
+    });
+
+    document.getElementById('edit-book-form').addEventListener('submit', async (e) => {
+      e.preventDefault();
+      if (!editingBookId) return;
+      const book = getBook(editingBookId);
+      const num = Math.max(1, Number(document.getElementById('edit-number').value) || book.number || 1);
+      const patch = {
+        shortTitle: document.getElementById('edit-short-title').value.trim() || book.shortTitle,
+        title: document.getElementById('edit-full-title').value.trim() || book.title,
+        author: document.getElementById('edit-author').value.trim() || book.author,
+        number: num,
+        roman: romanize(num),
+        spineTitle: (document.getElementById('edit-spine-title').value.trim() || book.shortTitle).toUpperCase(),
+        spineColor: document.getElementById('edit-spine-color').value || book.spineColor
+      };
+      if (editingCoverTemp !== undefined) {
+        patch.cover = editingCoverTemp;
+        patch.customCover = Boolean(editingCoverTemp);
+      }
+
+      if (book.custom) {
+        const idx = customBooksMem.findIndex((b) => b.id === book.id);
+        if (idx >= 0) {
+          customBooksMem[idx] = { ...customBooksMem[idx], ...patch };
+          await idbPutBook(customBooksMem[idx]);
+        }
+      } else {
+        bookOverridesMem[book.id] = { ...(bookOverridesMem[book.id] || {}), ...patch };
+        await idbSaveOverrides(bookOverridesMem);
+      }
+
+      closeModal('edit-book-modal');
+      renderLibrary();
+      showToast('Book details saved ✓');
+    });
+
+    document.getElementById('btn-edit-delete').addEventListener('click', async () => {
+      if (!editingBookId) return;
+      if (!confirm('Remove this imported book from your library?')) return;
+      const id = editingBookId;
+      closeModal('edit-book-modal');
+      await removeCustomBook(id);
     });
 
     // Profile update & reset
@@ -1346,9 +1706,9 @@
     });
     document.getElementById('btn-reset-demo').addEventListener('click', () => {
       if (!confirm('Reset all reading progress, streaks, bookmarks, and notes?')) return;
-      const keepCustom = state.customBooks;
+      const keepHide = state.hideDemoBooks;
       state = defaultState();
-      state.customBooks = keepCustom;
+      state.hideDemoBooks = keepHide;
       saveState();
       closeModal('import-modal');
       renderLibrary();
@@ -1360,6 +1720,26 @@
   initEvents();
   renderLibrary();
   applyReaderTheme();
+
+  // Load large imported books & cover overrides from IndexedDB asynchronously
+  (async () => {
+    try {
+      const legacy = [...customBooksMem];
+      const storedBooks = await idbGetAllBooks();
+      if (legacy.length) {
+        for (const b of legacy) {
+          if (!storedBooks.some((sb) => sb.id === b.id)) {
+            await idbPutBook(b);
+            storedBooks.push(b);
+          }
+        }
+        saveState(); // clear legacy copy from localStorage
+      }
+      customBooksMem = storedBooks;
+      bookOverridesMem = await idbLoadOverrides();
+      renderLibrary();
+    } catch {}
+  })();
 
   if ('serviceWorker' in navigator && location.protocol.startsWith('http')) {
     navigator.serviceWorker.register('./sw.js').catch(() => {});
