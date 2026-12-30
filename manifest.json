@@ -1,0 +1,22 @@
+{
+  "name": "Wizardly Books",
+  "short_name": "Wizardly",
+  "description": "A cozy, parchment-themed illustrated series reader with bookshelf spines, reading stats, streaks, ambient audio, offline saving, and EPUB/TXT import.",
+  "start_url": "./index.html",
+  "display": "standalone",
+  "background_color": "#F5F0E6",
+  "theme_color": "#8E2424",
+  "orientation": "portrait-primary",
+  "icons": [
+    {
+      "src": "./assets/icon-192.png",
+      "sizes": "192x192",
+      "type": "image/png"
+    },
+    {
+      "src": "./assets/icon-512.png",
+      "sizes": "512x512",
+      "type": "image/png"
+    }
+  ]
+}
